@@ -34,6 +34,7 @@ type CLI struct {
 	Lists         ListsCmd         `cmd:"" help:"List operations"`
 	Members       MembersCmd       `cmd:"" help:"Team member operations"`
 	Comments      CommentsCmd      `cmd:"" help:"Comment operations"`
+	Email         EmailCmd         `cmd:"" help:"Send email through ClickUp task composer"`
 	Time          TimeCmd          `cmd:"" help:"Time tracking"`
 	Groups        GroupsCmd        `cmd:"" help:"User group operations"`
 	Roles         RolesCmd         `cmd:"" help:"Custom role operations"`
