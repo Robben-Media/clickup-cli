@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -59,6 +60,9 @@ func (cmd *EmailSendCmd) validate() error {
 		if err != nil {
 			return fmt.Errorf("read body: %w", err)
 		}
+		if len(b) > maxBody {
+			return errors.New("body exceeds 64 KiB")
+		}
 		cmd.Body = string(b)
 	}
 	cmd.Body = strings.TrimSuffix(strings.ReplaceAll(cmd.Body, "\r\n", "\n"), "\n")
@@ -69,13 +73,13 @@ func (cmd *EmailSendCmd) validate() error {
 	return nil
 }
 
-func (cmd *EmailSendCmd) Run(ctx context.Context) error {
+func (cmd EmailSendCmd) Run(ctx context.Context) error {
 	if err := cmd.validate(); err != nil {
 		return newUsageError(err)
 	}
 	status := "preview"
 	if cmd.Send {
-		if err := runEmailBrowser(ctx, cmd); err != nil {
+		if err := runEmailBrowser(ctx, &cmd); err != nil {
 			return err
 		}
 		status = "recorded"
@@ -85,10 +89,10 @@ func (cmd *EmailSendCmd) Run(ctx context.Context) error {
 		return outfmt.WriteJSON(os.Stdout, struct {
 			Status string `json:"status"`
 			EmailSendCmd
-		}{status, *cmd})
+		}{status, cmd})
 	}
 	if outfmt.IsPlain(ctx) {
-		return outfmt.WritePlain(os.Stdout, []string{"STATUS", "TASK", "FROM", "TO", "SUBJECT", "BODY"}, [][]string{{status, cmd.TaskID, cmd.From, cmd.To, cmd.Subject, cmd.Body}})
+		return outfmt.WritePlain(os.Stdout, []string{"STATUS", "TASK", "FROM", "TO", "SUBJECT", "BODY"}, [][]string{{status, cmd.TaskID, cmd.From, cmd.To, cmd.Subject, strconv.Quote(cmd.Body)}})
 	}
 	fmt.Printf("%s  task %s\nFrom: %s\nTo: %s\nSubject: %s\n\n%s\n", status, cmd.TaskID, cmd.From, cmd.To, cmd.Subject, cmd.Body)
 	return nil
@@ -123,6 +127,8 @@ func runEmailBrowser(ctx context.Context, msg *EmailSendCmd) error {
 	// Send message contents through a pipe. Never pass API keys or Node startup hooks to the browser.
 	child := exec.CommandContext(timed, "node", "-e", emailDriver) // #nosec G204 -- embedded program only, never user input
 	child.Dir = dir
+	child.Cancel = func() error { return child.Process.Signal(os.Interrupt) }
+	child.WaitDelay = 4 * time.Second
 	child.Stdin = bytes.NewReader(data)
 	for _, k := range []string{"HOME", "PATH", "TMPDIR", "SystemRoot", "LOCALAPPDATA", "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "PLAYWRIGHT_BROWSERS_PATH", "CLICKUP_PLAYWRIGHT_DIR"} {
 		if val, ok := os.LookupEnv(k); ok {
@@ -134,7 +140,10 @@ func runEmailBrowser(ctx context.Context, msg *EmailSendCmd) error {
 		return errors.New("email requires Node.js on PATH")
 	}
 	if err != nil {
-		return errors.New("browser stopped unexpectedly. Check the task and Sent mail before retrying")
+		if msg == nil {
+			return errors.New("login window stopped unexpectedly")
+		}
+		return errors.New("send outcome unknown. Check the task and Sent mail. Do not retry")
 	}
 	var result struct {
 		Status  string `json:"status"`
@@ -144,7 +153,7 @@ func runEmailBrowser(ctx context.Context, msg *EmailSendCmd) error {
 		if result.Problem != "" {
 			return fmt.Errorf("email: %s", result.Problem)
 		}
-		return errors.New("unknown browser result. Check the task and Sent mail before retrying")
+		return errors.New("unknown browser result. Check the task and Sent mail. Do not retry")
 	}
 	return nil
 }

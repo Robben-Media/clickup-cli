@@ -41,17 +41,23 @@ async function compose(page, msg, reserve, stage) {
   const fromRow = box.getByText('From:', {exact:true}).locator('..');
   const chooser = fromRow.getByRole('button');
   await chooser.click();
-  const address = from.replace(/[.*+?^$()|[\]\\]/g,'\\$&');
   const accounts = page.getByRole('option').or(page.getByRole('menuitem')).filter({visible:true});
-  const account = accounts.filter({
-    hasText:new RegExp('(?:^|\\s|<)' + address + '>?$','i'), visible:true
+  await accounts.first().waitFor();
+  const choices = (await accounts.allInnerTexts()).map((text,index)=>{
+    const parts = text.trim().split(/\s+/);
+    const address = parts.pop().replace(/^<|>$/g,'').toLowerCase();
+    return {address,label:parts.join(' '),index,text};
   });
-  const label = (await account.innerText()).replace(new RegExp(address,'i'),'').replace(/[<>]/g,'').trim();
-  const names = (await accounts.allInnerTexts()).map(text =>
-    text.replace(/<?[^\s<>]+@[^\s<>]+>?$/, '').trim());
-  if (!label || names.filter(name=>name===label).length !== 1) throw Error();
-  await account.click();
-  await account.waitFor({state:'hidden'});
+  const matches = choices.filter(c=>c.address===from.toLowerCase());
+  if (matches.length!==1) throw Error();
+  const {label,index,text} = matches[0];
+  if (!label || choices.filter(c=>c.label===label).length !== 1) throw Error();
+  const account = accounts.nth(index);
+  await account.evaluate((el,expected)=>{
+    if (el.innerText!==expected) throw Error();
+    el.click();
+  },text);
+  await accounts.first().waitFor({state:'hidden'});
   const chosen = await chooser.innerText();
   if (chosen.trim() !== label) throw Error();
 
@@ -66,7 +72,7 @@ async function compose(page, msg, reserve, stage) {
   const outgoing = page.getByText('Comment sent via email to', {exact:true}).locator('..')
     .filter({has:page.getByText(to,{exact:true})});
   const matching = outgoing.locator('..')
-    .filter({hasText:subject});
+    .filter({has:page.getByText(subject,{exact:true})});
   const normalize = text => text.replace(/\s+/g, ' ').trim();
   const copies = async () => (await matching.allInnerTexts())
     .filter(text => normalize(text).includes(normalize(body))).length;
@@ -86,13 +92,45 @@ async function compose(page, msg, reserve, stage) {
   await verifyDraft();
   await send.click({trial:true});
   await verifyDraft();
+  // Pin the elements and visible state before reserving. A rerender or edit
+  // during the reservation must not redirect Send to another draft.
+  const panel = await box.elementHandle();
+  const target = await send.elementHandle();
+  const marker = await task.elementHandle();
+  const tab = await email.elementHandle();
+  const snapshot = await panel.evaluate(el => [el.innerHTML, [...el.querySelectorAll('input')].map(i=>i.value)]);
+  const url = page.url();
+  await verifyDraft();
   stage('this email was already attempted or its local receipt cannot be reserved. Check the task and Sent mail');
-  reserve();
+  await reserve();
   stage('send outcome unknown. Check the task and Sent mail. Do not retry');
-  await send.click();
+  await target.evaluate((el,{panel,marker,tab,snapshot,url})=>{
+    const current = [panel.innerHTML, [...panel.querySelectorAll('input')].map(i=>i.value)];
+    if (location.href!==url || !marker.isConnected || !tab.isConnected ||
+        tab.getAttribute('aria-selected')!=='true' || !panel.contains(el) ||
+        !el.isConnected || el.disabled || !el.getClientRects().length ||
+        JSON.stringify(current)!==JSON.stringify(snapshot)) throw Error();
+    el.click();
+  },{panel,marker,tab,snapshot,url});
   await matching.nth(before).waitFor({timeout:20000});
   if (await copies() !== previousCopies + 1) throw Error();
   await checkTask();
+}
+
+function receiptPath(profile,msg) {
+  const key = createHash('sha256').update(JSON.stringify([
+    msg.task_id,msg.from.toLowerCase(),msg.to.toLowerCase(),msg.subject,msg.body
+  ])).digest('hex');
+  return path.join(profile,'attempt-'+key);
+}
+
+function reserveAttempt(profile,msg) {
+  const file = fs.openSync(receiptPath(profile,msg),'wx',0o600);
+  try { fs.fsyncSync(file); } finally { fs.closeSync(file); }
+  if (process.platform!=='win32') {
+    const dir = fs.openSync(profile,'r');
+    try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
+  }
 }
 
 async function run() {
@@ -110,11 +148,7 @@ async function run() {
     stage('cannot open the dedicated browser. Check Chromium installation and close any other email login window');
     fs.mkdirSync(profile,{recursive:true,mode:0o700});
     if (process.platform !== 'win32' && (fs.lstatSync(profile).mode & 0o077)) throw Error();
-    const key = msg && createHash('sha256').update(JSON.stringify({
-      ...msg, from:msg.from.toLowerCase(), to:msg.to.toLowerCase()
-    })).digest('hex');
-    const receipt = key && path.join(profile, 'attempt-' + key);
-    if (receipt && fs.existsSync(receipt)) {
+    if (msg && fs.existsSync(receiptPath(profile,msg))) {
       stage('already attempted. Check the task and Sent mail before taking any action');
       throw Error();
     }
@@ -127,10 +161,10 @@ async function run() {
     stage('could not open ClickUp. Check your connection and sign-in');
     if (!msg) {
       await page.goto('https://app.clickup.com/', {waitUntil:'domcontentloaded'});
-      await browser.waitForEvent('close',{timeout:0});
+      await page.waitForEvent('close',{timeout:0});
     } else {
       await page.goto('https://app.clickup.com/t/' + msg.task_id, {waitUntil:'domcontentloaded',timeout:30000});
-      await compose(page,msg,()=>fs.writeFileSync(receipt,'attempted\n',{flag:'wx',mode:0o600}),stage);
+      await compose(page,msg,()=>reserveAttempt(profile,msg),stage);
     }
     return {status:'ok'};
   } catch {
@@ -143,5 +177,5 @@ async function run() {
 if (require.main === module || !require.main) {
   run().then(result=>process.stdout.write(JSON.stringify(result)));
 } else {
-  module.exports = {compose};
+  module.exports = {compose,reserveAttempt};
 }

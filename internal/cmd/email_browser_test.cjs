@@ -63,15 +63,40 @@ for (const [reason,change,expected] of [
   ['existing draft',()=>{subject.value='Keep this';},/existing draft/],
   ['wrong sender',()=>{account.onclick=()=>{account.hidden=true;};},/sender/],
   ['ambiguous sender name',()=>{account.insertAdjacentHTML('afterend','<div role="option">Test User other@example.org</div>');},/sender/],
-  ['extra recipient',()=>{body.addEventListener('input',()=>to.before(to.previousElementSibling.cloneNode(true)));},/mismatch/],
-  ['already attempted',()=>{},/already attempted/]
+  ['extra recipient',()=>{body.addEventListener('input',()=>to.before(to.previousElementSibling.cloneNode(true)));},/mismatch/]
 ]) {
   test('does not send with '+reason,async t=>{
     const page=await fixture(t);
     await page.evaluate(change);
     let stage;
-    await assert.rejects(compose(page,msg,()=>{throw Error('duplicate');},s=>{stage=s;}));
+    await assert.rejects(compose(page,msg,()=>{},s=>{stage=s;}));
     assert.match(stage,expected);
     assert.equal(await page.locator('#log').innerText(),'');
   });
 }
+
+test('a literal address containing braces never selects a different sender', async t=>{
+  const page=await fixture(t);
+  await page.evaluate(()=>{account.textContent='Test User aa@example.org';});
+  await assert.rejects(compose(page,{...msg,from:'a{2}@example.org'},()=>{},()=>{}));
+  assert.equal(await page.locator('#log').innerText(),'');
+});
+
+test('changing the subject after verification stops the click',async t=>{
+  const page=await fixture(t);
+  await assert.rejects(compose(page,msg,async ()=>{
+    await page.locator('#subject').fill('Unapproved replacement');
+  },()=>{}));
+  assert.equal(await page.locator('#log').innerText(),'');
+});
+
+test('a second attempt with the same envelope remains blocked after an interruption', t=>{
+  const fs=require('node:fs');
+  const path=require('node:path');
+  const {reserveAttempt}=require('./email.cjs');
+  const profile=fs.mkdtempSync(path.join(require('node:os').tmpdir(),'email-'));
+  t.after(()=>fs.rmSync(profile,{recursive:true}));
+  reserveAttempt(profile,msg);
+  assert.throws(()=>reserveAttempt(profile,{...msg,to:msg.to.toUpperCase()}),{code:'EEXIST'});
+  reserveAttempt(profile,{...msg,body:'Separate message'});
+});

@@ -88,7 +88,7 @@ clickup-cli email send TASKID --from sender@example.org --to recipient@example.o
 
 For browser setup, install Node.js and Playwright with Chromium on Linux or Chrome on macOS. Set `CLICKUP_PLAYWRIGHT_DIR` to the absolute path of the installed `playwright` package directory, or install the package under the CLI configuration directory. Run `clickup-cli email login` in a graphical session. Sign in, wait for the workspace to load, and close that window. Keep the private `email-profile` directory outside Git. Use the same OS account for sending. Preview needs no browser.
 
-Only use `--send` for approved mail. Use a native task ID, one bare address in each field and a body up to 64 KiB. The browser may add the linked account's configured signature. An existing draft, unexpected controls or an ambiguous sender can block sending. Check the task for a partial draft after an error.
+Only use `--send` for approved mail. Use a native task ID, one bare address in each field and a body up to 64 KiB before newline normalization. The sender needs a unique display name. In plain output the body is a quoted string with escaped newlines. The browser may add the linked account's configured signature. An existing draft, unexpected controls or an ambiguous sender can block sending. Check the task for a partial draft after an error.
 
 A `recorded` result means ClickUp displayed the outgoing activity. Check the mailbox for delivery. Before clicking Send the CLI reserves a local fingerprint of the task and message in the profile. Even an uncertain attempt blocks identical submissions from that profile. Other profiles and manual sends do not share this protection. After an interruption or uncertain result, check the task and Sent mail before doing anything else.
 

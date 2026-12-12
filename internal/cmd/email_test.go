@@ -3,6 +3,8 @@ package cmd
 import (
 	"context"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -50,5 +52,44 @@ func TestEmailPreviewNeedsNoSessionAndCreatesNoState(t *testing.T) {
 	entries, err := os.ReadDir(home)
 	if err != nil || len(entries) > 0 {
 		t.Fatalf("unexpected state %v, %v", entries, err)
+	}
+}
+
+func TestEmailRejectsLongStdinEvenWhenNewlineHitsLimit(t *testing.T) {
+	input, err := os.CreateTemp(t.TempDir(), "body")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	if _, err := input.WriteString(strings.Repeat("x", 65536) + "\napproved ending"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := input.Seek(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	orig := os.Stdin
+	os.Stdin = input
+	defer func() { os.Stdin = orig }()
+	cmd := EmailSendCmd{TaskID: "abc123", From: "sender@example.org", To: "one@example.org", Subject: "Hello", Body: "-"}
+	if err := cmd.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "64 KiB") {
+		t.Fatalf("want size error, got %v", err)
+	}
+}
+
+func TestEmailUnknownBrowserOutcomeStopsWithoutRetry(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX executable fixture")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", home)
+	t.Setenv("PATH", home)
+	if err := os.WriteFile(filepath.Join(home, "node"), []byte("#!/bin/sh\nif test -e already; then echo '{\"status\":\"ok\"}'; else : >already; exit 2; fi\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := EmailSendCmd{TaskID: "abc123", From: "sender@example.org", To: "one@example.org", Subject: "Hello", Body: "Test", Send: true}
+	err := cmd.Run(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "Do not retry") {
+		t.Fatalf("want ambiguous outcome, got %v", err)
 	}
 }
