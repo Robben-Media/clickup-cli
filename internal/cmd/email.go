@@ -1,0 +1,150 @@
+package cmd
+
+import (
+	"bytes"
+	"context"
+	_ "embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/mail"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/builtbyrobben/clickup-cli/internal/config"
+	"github.com/builtbyrobben/clickup-cli/internal/outfmt"
+)
+
+type EmailCmd struct {
+	Login EmailLoginCmd `cmd:"" help:"Open the dedicated ClickUp browser profile for sign-in"`
+	Send  EmailSendCmd  `cmd:"" help:"Preview one task email locally. Add --send to send it in ClickUp"`
+}
+
+type EmailLoginCmd struct{}
+
+type EmailSendCmd struct {
+	TaskID  string `arg:"" help:"Native ClickUp task ID" json:"task_id"`
+	From    string `required:"" help:"Exact linked sender address" json:"from"`
+	To      string `required:"" help:"One recipient address" json:"to"`
+	Subject string `required:"" help:"Single-line subject" json:"subject"`
+	Body    string `required:"" help:"Plain text or - to read from stdin" json:"body,omitempty"`
+	Send    bool   `help:"Send this email once instead of previewing" json:"-"`
+}
+
+var taskEmailID = regexp.MustCompile(`^[a-zA-Z0-9]+$`)
+
+func (cmd *EmailSendCmd) validate() error {
+	if !taskEmailID.MatchString(cmd.TaskID) {
+		return errors.New("use a native alphanumeric task ID")
+	}
+	for field, value := range map[string]string{"from": cmd.From, "to": cmd.To} {
+		a, err := mail.ParseAddress(value)
+		if err != nil || a.Address != value || strings.ContainsAny(value, " ,;<>\t\n\r\"") || !utf8.ValidString(value) {
+			return fmt.Errorf("%s must be one bare email address", field)
+		}
+	}
+	if !utf8.ValidString(cmd.Subject) || strings.TrimSpace(cmd.Subject) == "" || strings.IndexFunc(cmd.Subject, unicode.IsControl) >= 0 {
+		return errors.New("subject must be one nonempty line")
+	}
+	const maxBody = 64 * 1024
+	if cmd.Body == "-" {
+		b, err := io.ReadAll(io.LimitReader(os.Stdin, maxBody+1))
+		if err != nil {
+			return fmt.Errorf("read body: %w", err)
+		}
+		cmd.Body = string(b)
+	}
+	cmd.Body = strings.TrimSuffix(strings.ReplaceAll(cmd.Body, "\r\n", "\n"), "\n")
+	if strings.TrimSpace(cmd.Body) == "" || !utf8.ValidString(cmd.Body) || len(cmd.Body) > maxBody ||
+		strings.IndexFunc(cmd.Body, func(r rune) bool { return r != '\n' && unicode.IsControl(r) }) >= 0 {
+		return errors.New("body must be nonempty UTF-8 plain text up to 64 KiB without control characters other than newlines")
+	}
+	return nil
+}
+
+func (cmd *EmailSendCmd) Run(ctx context.Context) error {
+	if err := cmd.validate(); err != nil {
+		return newUsageError(err)
+	}
+	status := "preview"
+	if cmd.Send {
+		if err := runEmailBrowser(ctx, cmd); err != nil {
+			return err
+		}
+		status = "recorded"
+		cmd.Body = "" // Keep sent content out of automation logs.
+	}
+	if outfmt.IsJSON(ctx) {
+		return outfmt.WriteJSON(os.Stdout, struct {
+			Status string `json:"status"`
+			EmailSendCmd
+		}{status, *cmd})
+	}
+	if outfmt.IsPlain(ctx) {
+		return outfmt.WritePlain(os.Stdout, []string{"STATUS", "TASK", "FROM", "TO", "SUBJECT", "BODY"}, [][]string{{status, cmd.TaskID, cmd.From, cmd.To, cmd.Subject, cmd.Body}})
+	}
+	fmt.Printf("%s  task %s\nFrom: %s\nTo: %s\nSubject: %s\n\n%s\n", status, cmd.TaskID, cmd.From, cmd.To, cmd.Subject, cmd.Body)
+	return nil
+}
+
+func (*EmailLoginCmd) Run(ctx context.Context) error {
+	fmt.Fprintln(os.Stderr, "Sign in to ClickUp in the dedicated browser window, then close it.")
+	return runEmailBrowser(ctx, nil)
+}
+
+//go:embed email.cjs
+var emailDriver string
+
+func runEmailBrowser(ctx context.Context, msg *EmailSendCmd) error {
+	dir, err := config.EnsureConfigDir()
+	if err != nil {
+		return err
+	}
+	if !filepath.IsAbs(dir) {
+		return errors.New("email requires an absolute configuration directory")
+	}
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return fmt.Errorf("encode task email: %w", err)
+	}
+	timeout := 2 * time.Minute
+	if msg == nil {
+		timeout = 15 * time.Minute
+	}
+	timed, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	// Send message contents through a pipe. Never pass API keys or Node startup hooks to the browser.
+	child := exec.CommandContext(timed, "node", "-e", emailDriver) // #nosec G204 -- embedded program only, never user input
+	child.Dir = dir
+	child.Stdin = bytes.NewReader(data)
+	for _, k := range []string{"HOME", "PATH", "TMPDIR", "SystemRoot", "LOCALAPPDATA", "DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "PLAYWRIGHT_BROWSERS_PATH", "CLICKUP_PLAYWRIGHT_DIR"} {
+		if val, ok := os.LookupEnv(k); ok {
+			child.Env = append(child.Env, k+"="+val)
+		}
+	}
+	response, err := child.Output()
+	if errors.Is(err, exec.ErrNotFound) {
+		return errors.New("email requires Node.js on PATH")
+	}
+	if err != nil {
+		return errors.New("browser stopped unexpectedly. Check the task and Sent mail before retrying")
+	}
+	var result struct {
+		Status  string `json:"status"`
+		Problem string `json:"problem"`
+	}
+	if json.Unmarshal(response, &result) != nil || result.Status != "ok" {
+		if result.Problem != "" {
+			return fmt.Errorf("email: %s", result.Problem)
+		}
+		return errors.New("unknown browser result. Check the task and Sent mail before retrying")
+	}
+	return nil
+}
