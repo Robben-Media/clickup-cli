@@ -4,6 +4,20 @@ import (
 	"testing"
 )
 
+func TestValidateBackendSelection(t *testing.T) {
+	if err := ValidateBackendSelection("file"); err != nil {
+		t.Fatalf("file should be valid: %v", err)
+	}
+	if err := ValidateBackendSelection("auto"); err != nil {
+		t.Fatalf("auto should be valid: %v", err)
+	}
+	if err := ValidateBackendSelection("nope"); err == nil {
+		t.Fatal("expected error for invalid backend")
+	}
+	// keychain may or may not be registered depending on platform/cgo; just ensure no panic
+	_ = ValidateBackendSelection("keychain")
+}
+
 func TestNormalizeKeyringBackend(t *testing.T) {
 	tests := []struct {
 		input    string

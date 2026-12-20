@@ -57,7 +57,12 @@ func ResolveKeyringBackendInfo() (KeyringBackendInfo, error) {
 		return KeyringBackendInfo{Value: v, Source: keyringBackendSourceEnv}, nil
 	}
 
-	// Could read from config file here if needed
+	if cfgBackend, err := config.GetKeyringBackend(); err != nil {
+		return KeyringBackendInfo{}, err
+	} else if v := normalizeKeyringBackend(cfgBackend); v != "" {
+		return KeyringBackendInfo{Value: v, Source: keyringBackendSourceConfig}, nil
+	}
+
 	return KeyringBackendInfo{Value: keyringBackendAuto, Source: keyringBackendSourceDefault}, nil
 }
 
@@ -72,6 +77,49 @@ func allowedBackends(info KeyringBackendInfo) ([]keyring.BackendType, error) {
 	default:
 		return nil, fmt.Errorf("%w: %q (expected %s, keychain, or file)", errInvalidKeyringBackend, info.Value, keyringBackendAuto)
 	}
+}
+
+// BackendAvailable reports whether the named backend is registered on this build/OS.
+// "auto" is always considered available (resolved at open time).
+func BackendAvailable(backend string) bool {
+	backend = normalizeKeyringBackend(backend)
+	if backend == "" || backend == keyringBackendAuto {
+		return true
+	}
+
+	var want keyring.BackendType
+	switch backend {
+	case "keychain":
+		want = keyring.KeychainBackend
+	case "file":
+		want = keyring.FileBackend
+	default:
+		return false
+	}
+
+	for _, b := range keyring.AvailableBackends() {
+		if b == want {
+			return true
+		}
+	}
+
+	return false
+}
+
+// ValidateBackendSelection checks a user-selected backend name before persistence.
+func ValidateBackendSelection(backend string) error {
+	backend = normalizeKeyringBackend(backend)
+	switch backend {
+	case "auto", "keychain", "file":
+	default:
+		return fmt.Errorf("%w: %q (expected %s, keychain, or file)", errInvalidKeyringBackend, backend, keyringBackendAuto)
+	}
+
+	if !BackendAvailable(backend) {
+		return fmt.Errorf("%w: %q is not available on this platform/build", errInvalidKeyringBackend, backend)
+	}
+
+	return nil
 }
 
 func fileKeyringPasswordFunc() keyring.PromptFunc {
@@ -126,8 +174,11 @@ func openKeyring() (keyring.Keyring, error) {
 	}
 
 	cfg := keyring.Config{
-		ServiceName:              config.AppName,
-		KeychainTrustApplication: false,
+		ServiceName: config.AppName,
+		// Trust this binary for silent keychain reads when the user grants access.
+		// Ad-hoc CLI rebuilds still re-prompt; prefer CLICKUP_CLI_KEYRING_BACKEND=file
+		// (or config keyring_backend) for agent/headless use on macOS.
+		KeychainTrustApplication: true,
 		AllowedBackends:          backends,
 		FileDir:                  keyringDir,
 		FilePasswordFunc:         fileKeyringPasswordFunc(),

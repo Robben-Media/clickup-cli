@@ -102,29 +102,63 @@ func NormalizeEnvVarName(cliName string) string {
 
 // configData is the structure of config.json.
 type configData struct {
-	TeamID      string `json:"team_id,omitempty"`
-	WorkspaceID string `json:"workspace_id,omitempty"`
+	TeamID         string `json:"team_id,omitempty"`
+	WorkspaceID    string `json:"workspace_id,omitempty"`
+	KeyringBackend string `json:"keyring_backend,omitempty"` // auto|keychain|file
 }
 
-// GetTeamID reads the team ID from the config file.
-func GetTeamID() (string, error) {
+// loadConfig reads config.json or returns an empty config when missing.
+func loadConfig() (configData, error) {
 	cfgPath, err := ConfigPath()
 	if err != nil {
-		return "", err
+		return configData{}, err
 	}
 
 	data, err := os.ReadFile(cfgPath) //nolint:gosec // path is from ConfigPath(), not user input
 	if err != nil {
 		if os.IsNotExist(err) {
-			return "", nil
+			return configData{}, nil
 		}
 
-		return "", fmt.Errorf("read config file: %w", err)
+		return configData{}, fmt.Errorf("read config file: %w", err)
 	}
 
 	var cfg configData
 	if err := json.Unmarshal(data, &cfg); err != nil {
-		return "", fmt.Errorf("parse config file: %w", err)
+		return configData{}, fmt.Errorf("parse config file: %w", err)
+	}
+
+	return cfg, nil
+}
+
+// writeConfig writes config.json with mode 0600.
+func writeConfig(cfg configData) error {
+	if _, err := EnsureConfigDir(); err != nil {
+		return err
+	}
+
+	cfgPath, err := ConfigPath()
+	if err != nil {
+		return err
+	}
+
+	out, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal config: %w", err)
+	}
+
+	if err := os.WriteFile(cfgPath, out, 0o600); err != nil {
+		return fmt.Errorf("write config file: %w", err)
+	}
+
+	return nil
+}
+
+// GetTeamID reads the team ID from the config file.
+func GetTeamID() (string, error) {
+	cfg, err := loadConfig()
+	if err != nil {
+		return "", err
 	}
 
 	return cfg.TeamID, nil
@@ -132,92 +166,56 @@ func GetTeamID() (string, error) {
 
 // GetWorkspaceID reads the workspace ID from the config file.
 func GetWorkspaceID() (string, error) {
-	cfgPath, err := ConfigPath()
+	cfg, err := loadConfig()
 	if err != nil {
 		return "", err
-	}
-
-	data, err := os.ReadFile(cfgPath) //nolint:gosec // path is from ConfigPath(), not user input
-	if err != nil {
-		if os.IsNotExist(err) {
-			return "", nil
-		}
-
-		return "", fmt.Errorf("read config file: %w", err)
-	}
-
-	var cfg configData
-	if err := json.Unmarshal(data, &cfg); err != nil {
-		return "", fmt.Errorf("parse config file: %w", err)
 	}
 
 	return cfg.WorkspaceID, nil
 }
 
+// GetKeyringBackend reads the preferred keyring backend from config (auto|keychain|file).
+func GetKeyringBackend() (string, error) {
+	cfg, err := loadConfig()
+	if err != nil {
+		return "", err
+	}
+
+	return strings.TrimSpace(cfg.KeyringBackend), nil
+}
+
 // SetTeamID writes the team ID to the config file.
 func SetTeamID(teamID string) error {
-	_, err := EnsureConfigDir()
+	cfg, err := loadConfig()
 	if err != nil {
 		return err
-	}
-
-	cfgPath, err := ConfigPath()
-	if err != nil {
-		return err
-	}
-
-	// Read existing config or start fresh
-	var cfg configData
-
-	data, err := os.ReadFile(cfgPath) //nolint:gosec // path is from ConfigPath(), not user input
-	if err == nil {
-		_ = json.Unmarshal(data, &cfg)
 	}
 
 	cfg.TeamID = teamID
 
-	out, err := json.MarshalIndent(cfg, "", "  ")
-	if err != nil {
-		return fmt.Errorf("marshal config: %w", err)
-	}
-
-	if err := os.WriteFile(cfgPath, out, 0o600); err != nil {
-		return fmt.Errorf("write config file: %w", err)
-	}
-
-	return nil
+	return writeConfig(cfg)
 }
 
 // SetWorkspaceID writes the workspace ID to the config file.
 func SetWorkspaceID(workspaceID string) error {
-	_, err := EnsureConfigDir()
+	cfg, err := loadConfig()
 	if err != nil {
 		return err
-	}
-
-	cfgPath, err := ConfigPath()
-	if err != nil {
-		return err
-	}
-
-	// Read existing config or start fresh
-	var cfg configData
-
-	data, err := os.ReadFile(cfgPath) //nolint:gosec // path is from ConfigPath(), not user input
-	if err == nil {
-		_ = json.Unmarshal(data, &cfg)
 	}
 
 	cfg.WorkspaceID = workspaceID
 
-	out, err := json.MarshalIndent(cfg, "", "  ")
+	return writeConfig(cfg)
+}
+
+// SetKeyringBackend writes the keyring backend preference to the config file.
+func SetKeyringBackend(backend string) error {
+	cfg, err := loadConfig()
 	if err != nil {
-		return fmt.Errorf("marshal config: %w", err)
+		return err
 	}
 
-	if err := os.WriteFile(cfgPath, out, 0o600); err != nil {
-		return fmt.Errorf("write config file: %w", err)
-	}
+	cfg.KeyringBackend = strings.TrimSpace(backend)
 
-	return nil
+	return writeConfig(cfg)
 }

@@ -19,10 +19,85 @@ type AuthCmd struct {
 	SetKey       AuthSetKeyCmd       `cmd:"" help:"Set API key (uses --stdin by default)"`
 	SetTeam      AuthSetTeamCmd      `cmd:"" help:"Set ClickUp Team ID"`
 	SetWorkspace AuthSetWorkspaceCmd `cmd:"" help:"Set ClickUp Workspace ID for v3 API"`
+	Keyring      AuthKeyringCmd      `cmd:"" help:"Show or set keyring backend (auto|keychain|file)"`
 	Status       AuthStatusCmd       `cmd:"" help:"Show authentication status"`
 	Remove       AuthRemoveCmd       `cmd:"" help:"Remove stored credentials"`
 	Whoami       AuthWhoamiCmd       `cmd:"" help:"Get the currently authorized user"`
 	Token        AuthTokenCmd        `cmd:"" help:"Exchange OAuth authorization code for access token"`
+}
+
+// AuthKeyringCmd shows or persists the credential keyring backend preference.
+// Use "file" on macOS agent/headless setups to avoid Keychain password dialogs.
+type AuthKeyringCmd struct {
+	Backend string `arg:"" optional:"" name:"backend" help:"auto|keychain|file (omit to show current)"`
+}
+
+func (cmd *AuthKeyringCmd) Run(ctx context.Context) error {
+	if cmd.Backend != "" {
+		backend := strings.ToLower(strings.TrimSpace(cmd.Backend))
+		if err := secrets.ValidateBackendSelection(backend); err != nil {
+			return err
+		}
+
+		if err := config.SetKeyringBackend(backend); err != nil {
+			return fmt.Errorf("write keyring backend: %w", err)
+		}
+
+		// Env still wins at runtime; surface that so scripts do not assume config is active.
+		effective, err := secrets.ResolveKeyringBackendInfo()
+		if err != nil {
+			return fmt.Errorf("resolve keyring backend: %w", err)
+		}
+
+		if outfmt.IsJSON(ctx) {
+			return outfmt.WriteJSON(os.Stdout, map[string]string{
+				"status":                    "success",
+				"keyring_backend_config":    backend,
+				"keyring_backend_effective": effective.Value,
+				"keyring_backend_source":    effective.Source,
+			})
+		}
+		if outfmt.IsPlain(ctx) {
+			return outfmt.WritePlain(
+				os.Stdout,
+				[]string{"STATUS", "CONFIG_BACKEND", "EFFECTIVE_BACKEND", "SOURCE"},
+				[][]string{{"success", backend, effective.Value, effective.Source}},
+			)
+		}
+
+		fmt.Fprintf(os.Stderr, "Keyring backend preference saved: %s (config)\n", backend)
+		if effective.Source == "env" && effective.Value != backend {
+			fmt.Fprintf(os.Stderr, "Note: effective backend is still %s (source: env). Unset CLICKUP_CLI_KEYRING_BACKEND to use config.\n", effective.Value)
+		} else {
+			fmt.Fprintf(os.Stderr, "Effective backend: %s (source: %s)\n", effective.Value, effective.Source)
+		}
+		if backend == "file" {
+			fmt.Fprintln(os.Stderr, "Tip: set CLICKUP_CLI_KEYRING_PASS for non-interactive file-keyring unlock.")
+			fmt.Fprintln(os.Stderr, "Re-run: clickup-cli auth set-key --stdin  (stores key in the file backend)")
+		}
+
+		return nil
+	}
+
+	info, err := secrets.ResolveKeyringBackendInfo()
+	if err != nil {
+		return fmt.Errorf("resolve keyring backend: %w", err)
+	}
+
+	if outfmt.IsJSON(ctx) {
+		return outfmt.WriteJSON(os.Stdout, map[string]string{
+			"keyring_backend":        info.Value,
+			"keyring_backend_source": info.Source,
+		})
+	}
+	if outfmt.IsPlain(ctx) {
+		return outfmt.WritePlain(os.Stdout, []string{"BACKEND", "SOURCE"}, [][]string{{info.Value, info.Source}})
+	}
+
+	fmt.Fprintf(os.Stdout, "Keyring backend: %s (source: %s)\n", info.Value, info.Source)
+	fmt.Fprintln(os.Stdout, "Set with: clickup-cli auth keyring file|keychain|auto")
+
+	return nil
 }
 
 type AuthSetKeyCmd struct {
@@ -74,17 +149,22 @@ func (cmd *AuthSetKeyCmd) Run(ctx context.Context) error {
 		return fmt.Errorf("store API key: %w", err)
 	}
 
+	backendMsg := "credential store"
+	if info, err := secrets.ResolveKeyringBackendInfo(); err == nil {
+		backendMsg = "credential store (" + info.Value + ")"
+	}
+
 	if outfmt.IsJSON(ctx) {
 		return outfmt.WriteJSON(os.Stdout, map[string]string{
 			"status":  "success",
-			"message": "API key stored in keyring",
+			"message": "API key stored in " + backendMsg,
 		})
 	}
 	if outfmt.IsPlain(ctx) {
-		return outfmt.WritePlain(os.Stdout, []string{"STATUS", "MESSAGE"}, [][]string{{"success", "API key stored in keyring"}})
+		return outfmt.WritePlain(os.Stdout, []string{"STATUS", "MESSAGE"}, [][]string{{"success", "API key stored in " + backendMsg}})
 	}
 
-	fmt.Fprintln(os.Stderr, "API key stored in keyring")
+	fmt.Fprintln(os.Stderr, "API key stored in "+backendMsg)
 
 	return nil
 }
@@ -150,19 +230,35 @@ func (cmd *AuthSetWorkspaceCmd) Run(ctx context.Context) error {
 type AuthStatusCmd struct{}
 
 func (cmd *AuthStatusCmd) Run(ctx context.Context) error {
-	store, err := secrets.OpenDefault()
-	if err != nil {
-		return fmt.Errorf("open credential store: %w", err)
-	}
-
-	hasKey, err := store.HasKey()
-	if err != nil {
-		return fmt.Errorf("check API key: %w", err)
-	}
-
-	// Check environment variable overrides
+	// Check environment variable overrides first so status does not open
+	// macOS Keychain (or any keyring backend) when CLICKUP_API_KEY is set.
 	envKey := os.Getenv("CLICKUP_API_KEY")
 	envOverride := envKey != ""
+
+	backendInfo, err := secrets.ResolveKeyringBackendInfo()
+	if err != nil {
+		return fmt.Errorf("resolve keyring backend: %w", err)
+	}
+
+	storageLabel := backendInfo.Value
+	if storageLabel == "" || storageLabel == "auto" {
+		storageLabel = "auto"
+	}
+
+	hasKey := envOverride
+	var store secrets.Store
+
+	if !envOverride {
+		store, err = secrets.OpenDefault()
+		if err != nil {
+			return fmt.Errorf("open credential store: %w", err)
+		}
+
+		hasKey, err = store.HasKey()
+		if err != nil {
+			return fmt.Errorf("check API key: %w", err)
+		}
+	}
 
 	envTeamID := os.Getenv("CLICKUP_TEAM_ID")
 	cfgTeamID, _ := config.GetTeamID()
@@ -187,11 +283,12 @@ func (cmd *AuthStatusCmd) Run(ctx context.Context) error {
 	}
 
 	status := map[string]any{
-		"has_key":          hasKey,
-		"env_override":     envOverride,
-		"storage_backend":  "keyring",
-		"has_team_id":      teamID != "",
-		"has_workspace_id": workspaceID != "",
+		"has_key":                hasKey,
+		"env_override":           envOverride,
+		"storage_backend":        storageLabel,
+		"storage_backend_source": backendInfo.Source,
+		"has_team_id":            teamID != "",
+		"has_workspace_id":       workspaceID != "",
 	}
 
 	if teamID != "" {
@@ -204,8 +301,8 @@ func (cmd *AuthStatusCmd) Run(ctx context.Context) error {
 		status["workspace_id_source"] = workspaceSource
 	}
 
-	if hasKey && !envOverride {
-		// Show redacted key
+	if hasKey && !envOverride && store != nil {
+		// Show redacted key from credential store only (never print env value)
 		key, err := store.GetAPIKey()
 		if err == nil && len(key) > 8 {
 			status["key_redacted"] = key[:4] + "..." + key[len(key)-4:]
@@ -216,7 +313,7 @@ func (cmd *AuthStatusCmd) Run(ctx context.Context) error {
 		return outfmt.WriteJSON(os.Stdout, status)
 	}
 	if outfmt.IsPlain(ctx) {
-		headers := []string{"HAS_KEY", "ENV_OVERRIDE", "STORAGE", "HAS_TEAM_ID", "TEAM_ID", "TEAM_SOURCE", "HAS_WORKSPACE_ID", "WORKSPACE_ID", "WORKSPACE_SOURCE"}
+		headers := []string{"HAS_KEY", "ENV_OVERRIDE", "STORAGE", "STORAGE_SOURCE", "HAS_TEAM_ID", "TEAM_ID", "TEAM_SOURCE", "HAS_WORKSPACE_ID", "WORKSPACE_ID", "WORKSPACE_SOURCE"}
 		ts := teamSource
 		if teamID == "" {
 			ts = ""
@@ -228,7 +325,8 @@ func (cmd *AuthStatusCmd) Run(ctx context.Context) error {
 		rows := [][]string{{
 			fmt.Sprintf("%t", hasKey),
 			fmt.Sprintf("%t", envOverride),
-			"keyring",
+			storageLabel,
+			backendInfo.Source,
 			fmt.Sprintf("%t", teamID != ""),
 			teamID,
 			ts,
@@ -240,7 +338,7 @@ func (cmd *AuthStatusCmd) Run(ctx context.Context) error {
 	}
 
 	// Human-readable output
-	fmt.Fprintf(os.Stdout, "Storage: %s\n", status["storage_backend"])
+	fmt.Fprintf(os.Stdout, "Storage: %s (source: %s)\n", storageLabel, backendInfo.Source)
 
 	switch {
 	case envOverride:
