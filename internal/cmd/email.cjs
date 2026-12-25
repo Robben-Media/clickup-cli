@@ -6,20 +6,93 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 
-async function compose(page, msg, reserve, stage, wait = 20000) {
+// sentEntries reads the task's outgoing entries that carry this email. ClickUp can
+// load older history at any time, so an entry is fresh only if its own time label
+// says it was just made. A label is an element above the body whose whole text is a
+// time. What follows the body can be more of an older email, or a reply to it.
+function sentEntries(page, {to,subject,body}, known) {
+  return page.getByText('Comment sent via email to', {exact:true}).locator('..')
+    .filter({has:page.getByText(to,{exact:true})}).locator('..')
+    .filter({has:page.getByText(subject,{exact:true})})
+    .evaluateAll((els,{known,to,subject,body})=>{
+      const flat = text => (text || '').replace(/\s+/g,' ').trim();
+      const textOf = el => flat(el.innerText);
+      const justNow = /^(just now|[1-5]?\d ?s(ec(ond)?s?)? ago)$/i;
+      const time = /^(just now|(yesterday|today)\b.{0,20}|(an?|\d+) ?(s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?|w|wks?|weeks?|months?|y|yrs?|years?)( ago)?|((jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]* \d{1,2}|\d{1,4}[:\/.-]\d{2})\b.{0,30})$/i;
+      const failure = /\b(fail(ed|ure)?|retry|not sent|unsent|undelivered|bounced|could ?n.t|could not|unable|error)\b/i;
+      const pending = /\b(sending|pending|queued|scheduled)\b/i;
+      const holdsBody = el => textOf(el).includes(flat(body));
+      const innermost = (list,test) => list.filter(el => test(el) && ![...el.children].some(test));
+      const found = {all:0,fresh:0,failed:0};
+      for (const entry of els) {
+        if (known?.has(entry) || !holdsBody(entry)) continue;
+        found.all++;
+        const parts = [...entry.querySelectorAll('*')].filter(el => el.getClientRects().length);
+        let rest = textOf(entry);
+        for (const part of [body,subject,to]) rest = rest.replace(flat(part),()=>'|');
+        rest += parts.map(el => ' | ' + (el.getAttribute('aria-label') || '') + ' | ' + (el.title || '')).join('');
+        if (failure.test(rest)) { found.failed++; continue; }
+        const bodies = innermost(parts,holdsBody);
+        const times = innermost(parts.filter(el => !bodies.some(b => b.contains(el))),
+          el => time.test(textOf(el)) && textOf(el) !== flat(subject));
+        if (pending.test(rest) || !bodies.length || times.length !== 1 || !justNow.test(textOf(times[0]))) continue;
+        const [label] = times;
+        if (bodies.every(b => label.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING)) found.fresh++;
+      }
+      return found;
+    },{known,to,subject,body});
+}
+
+// recipientRow lists the visible words, button names and addresses around the
+// recipient, Cc and Bcc fields, and any filled field besides recipient and subject.
+function recipientRow(recipient, subject) {
+  return recipient.evaluate((input,subject)=>{
+    const buttons = el => [...el.querySelectorAll('button,[role="button"]')].filter(b => b.getClientRects().length)
+      .map(b => (b.getAttribute('aria-label') || b.innerText || b.title || '').trim());
+    let row = input;
+    while (row && !(buttons(row).includes('Cc') && buttons(row).includes('Bcc'))) row = row.parentElement;
+    if (!row) throw Error();
+    const outside = el => !el.closest('[contenteditable="true"]');
+    const words = [];
+    const walk = document.createTreeWalker(row,NodeFilter.SHOW_TEXT);
+    while (walk.nextNode()) {
+      const el = walk.currentNode.parentElement;
+      if (outside(el) && el.getClientRects().length) words.push(...walk.currentNode.data.split(/\s+/).filter(Boolean));
+    }
+    const hints = [...row.querySelectorAll('[title],[aria-label]')].filter(outside)
+      .flatMap(el => [el.title,el.getAttribute('aria-label')]);
+    const addresses = [...words,...hints].join(' ').match(/[^\s<>(),;:"]+@[^\s<>(),;:"]+/g) || [];
+    const filled = [...row.querySelectorAll('input:not([type]),input[type="text"],input[type="email"],input[type="search"],textarea')]
+      .filter(i => i !== input && i.value && i.value !== subject).length;
+    return {words,buttons:buttons(row),addresses,filled};
+  },subject);
+}
+
+// extras returns the items of after that before and allowed do not account for.
+function extras(after, before, allowed) {
+  const spare = [...before,...allowed];
+  return after.filter(item => {
+    const at = spare.indexOf(item);
+    if (at >= 0) spare.splice(at,1);
+    return at < 0;
+  });
+}
+
+async function compose(page, msg, reserve, stage, {wait = 20000, settle = 5000} = {}) {
   const {task_id: id, from, to, subject, body} = msg;
   const button = (root, name) => root.getByRole('button', {name, exact: true});
-  const task = button(page, 'Copy Task ID ' + id);
+  const taskOn = p => button(p, 'Copy Task ID ' + id);
+  const task = taskOn(page);
   const email = page.getByRole('tab', {name: 'Email', exact: true});
-  const checkTask = async () => {
-    const url = new URL(page.url());
+  const checkTask = async (p = page) => {
+    const url = new URL(p.url());
     if (url.origin !== 'https://app.clickup.com' ||
         !new RegExp('^/t/(?:[0-9]+/)?' + id + '/?$').test(url.pathname) ||
-        !await task.isVisible()) throw Error();
+        !await taskOn(p).isVisible()) throw Error();
   };
 
   stage('cannot verify the task. Check access and run email login if necessary');
-  await task.waitFor({timeout: 30000});
+  await task.waitFor({timeout:30000});
   await checkTask();
   stage('cannot identify a single email composer on the requested task');
   await email.click();
@@ -29,13 +102,23 @@ async function compose(page, msg, reserve, stage, wait = 20000) {
   const recipient = box.getByRole('textbox',{name:'',exact:true}).and(box.locator('input:visible'));
   const send = button(box, 'Send');
   const remove = button(box, 'Remove');
+  const attached = async () => await box.getByRole('button',{name:/(remove|delete|detach) (attachment|file)/i}).count() > 0 ||
+    await box.evaluate(el => {
+      const walk = document.createTreeWalker(el,NodeFilter.SHOW_TEXT);
+      while (walk.nextNode()) {
+        const parent = walk.currentNode.parentElement;
+        if (!parent.closest('[contenteditable="true"]') && parent.getClientRects().length &&
+            /\S\.(pdf|docx?|xlsx?|pptx?|csv|txt|png|jpe?g|gif|webp|heic|svg|zip|mp4|mov|ics|eml|html?)\b/i.test(walk.currentNode.data)) return true;
+      }
+      return false;
+    });
   await title.waitFor();
   await editor.waitFor();
   stage('existing draft or unexpected fields. Inspect the task before sending');
   if (await title.inputValue() || await recipient.inputValue() ||
       (await editor.innerText()).trim() || await remove.count() ||
-      await box.getByRole('button',{name:/remove (attachment|file)/i}).count() ||
-      await send.isEnabled()) throw Error();
+      await attached() || await send.isEnabled()) throw Error();
+  const pristine = await recipientRow(recipient,subject);
 
   stage('the requested sender is unavailable or ambiguous');
   const fromRow = box.getByText('From:', {exact:true}).locator('..');
@@ -69,34 +152,29 @@ async function compose(page, msg, reserve, stage, wait = 20000) {
   await editor.fill(body);
   await send.waitFor();
   stage('draft or recipient mismatch. Inspect the unsent draft');
-  const outgoing = page.getByText('Comment sent via email to', {exact:true}).locator('..')
-    .filter({has:page.getByText(to,{exact:true})});
-  const matching = outgoing.locator('..')
-    .filter({has:page.getByText(subject,{exact:true})});
-  // ClickUp can load older history at any time, so a new element alone does not
-  // prove a send. Count an entry only if it was absent at the click and its own
-  // time label, outside the recipient, subject and body, says it was just made.
-  const entries = known => matching.evaluateAll((els,{known,to,subject,body})=>{
-    const flat = text => text.replace(/\s+/g,' ').trim();
-    const found = {current:0,unproven:0};
-    for (const el of els) {
-      let text = flat(el.innerText);
-      if (known?.has(el) || !text.includes(flat(body))) continue;
-      for (const part of [body,subject,to]) text = text.replace(flat(part),()=>'|');
-      if (/\b(just now|[1-5]?\d ?s(ec(ond)?s?)? ago)\b/i.test(text)) found.current++;
-      else found.unproven++;
-    }
-    return found;
-  },{known,to,subject,body});
+  const split = text => text.trim().split(/\s+/);
+  // Anything new around the recipient that is not the approved address or the
+  // chosen sender is a Cc, a Bcc or another recipient, whatever its button says.
+  const onlyRecipient = async () => {
+    const row = await recipientRow(recipient,subject);
+    return !row.filled && row.addresses.every(a => [to,from].some(ok => ok.toLowerCase() === a.toLowerCase())) &&
+      !extras(row.words,pristine.words,[...split(chosen),to,'Remove']).length &&
+      !extras(row.buttons.filter(name => !name.includes(to)),pristine.buttons,[chosen.trim(),'Remove']).length;
+  };
+  const onlyText = () => editor.evaluate((el,body)=>{
+    const bare = text => text.replace(/[\s\u200b\ufeff]/g,'');
+    return bare(el.textContent) === bare(body) &&
+      !el.querySelector('img[src],svg,picture,video,audio,iframe,object,embed,canvas,input,[style*="url("]');
+  },body);
   const verifyDraft = async () => {
     await checkTask();
     if (await email.getAttribute('aria-selected') !== 'true' ||
         await chooser.innerText() !== chosen ||
         await remove.count() !== 1 || await recipient.inputValue() ||
         !await remove.locator('..').getByText(to,{exact:true}).isVisible() ||
-        !await button(box, 'Cc').isVisible() || !await button(box, 'Bcc').isVisible() ||
         await title.inputValue() !== subject ||
         (await editor.innerText()).replace(/\r\n/g,'\n').replace(/\n$/,'') !== body ||
+        !await onlyText() || !await onlyRecipient() || await attached() ||
         !await send.isEnabled()) throw Error();
   };
   await verifyDraft();
@@ -111,11 +189,29 @@ async function compose(page, msg, reserve, stage, wait = 20000) {
   const snapshot = await panel.evaluate(el => [el.innerHTML, [...el.querySelectorAll('input')].map(i=>i.value)]);
   const url = page.url();
   await verifyDraft();
-  stage('the task shows an identical email from the last minute. Check the task and Sent mail');
-  if ((await entries()).current) throw Error();
+  stage('the task already shows this email, so nothing was sent. If it has to go out again, send it by hand in ClickUp');
+  if ((await sentEntries(page,msg)).all) throw Error();
   stage('this email was already attempted or its local receipt cannot be reserved. Check the task and Sent mail');
   await reserve();
   stage('send outcome unknown. Check the task and Sent mail. Do not retry');
+  const confirm = async (p, known) => {
+    const deadline = Date.now() + wait;
+    let found = await sentEntries(p,msg,known);
+    while (!found.fresh && !found.failed && Date.now() < deadline) {
+      await p.waitForTimeout(100);
+      found = await sentEntries(p,msg,known);
+    }
+    if (found.fresh || found.failed) {
+      await p.waitForTimeout(settle);
+      found = await sentEntries(p,msg,known);
+    }
+    if (found.failed) {
+      stage('send outcome unknown. ClickUp shows a problem on the entry. Check the task and Sent mail. Do not retry');
+    } else if (!found.fresh && found.all) {
+      stage('send outcome unknown. A matching entry appeared, but nothing shows it is from this send. Check the task and Sent mail. Do not retry');
+    }
+    if (found.fresh !== 1 || found.failed) throw Error();
+  };
   const known = await target.evaluateHandle((el,{panel,marker,tab,snapshot,url})=>{
     const current = [panel.innerHTML, [...panel.querySelectorAll('input')].map(i=>i.value)];
     if (location.href!==url || !marker.isConnected || !tab.isConnected ||
@@ -126,17 +222,19 @@ async function compose(page, msg, reserve, stage, wait = 20000) {
     el.click();
     return known;
   },{panel,marker,tab,snapshot,url});
-  const deadline = Date.now() + wait;
-  let found = await entries(known);
-  while (!found.current && Date.now() < deadline) {
-    await page.waitForTimeout(100);
-    found = await entries(known);
+  await confirm(page,known);
+  // The page can show the entry before the server answers. Read the task again
+  // in a second tab, because reloading this one could cancel a slow request.
+  const second = await page.context().newPage();
+  try {
+    second.setDefaultTimeout(8000);
+    await second.goto(url,{waitUntil:'domcontentloaded',timeout:30000});
+    await taskOn(second).waitFor({timeout:30000});
+    await checkTask(second);
+    await confirm(second);
+  } finally {
+    await second.close();
   }
-  if (!found.current && found.unproven) {
-    stage('send outcome unknown. A matching entry appeared, but nothing shows it is from this send. Check the task and Sent mail. Do not retry');
-  }
-  if (found.current !== 1) throw Error();
-  await checkTask();
 }
 
 function receiptPath(profile,msg) {
@@ -153,6 +251,11 @@ function reserveAttempt(profile,msg) {
     const dir = fs.openSync(profile,'r');
     try { fs.fsyncSync(dir); } finally { fs.closeSync(dir); }
   }
+}
+
+// A killed command cannot report what this process does, so stop before sending.
+function requireCommand() {
+  process.kill(Number(process.env.CLICKUP_EMAIL_COMMAND_PID || NaN),0);
 }
 
 async function run() {
@@ -186,7 +289,7 @@ async function run() {
       await page.waitForEvent('close',{timeout:0});
     } else {
       await page.goto('https://app.clickup.com/t/' + msg.task_id, {waitUntil:'domcontentloaded',timeout:30000});
-      await compose(page,msg,()=>reserveAttempt(profile,msg),stage);
+      await compose(page,msg,()=>{ requireCommand(); reserveAttempt(profile,msg); },stage);
     }
     return {status:'ok'};
   } catch {

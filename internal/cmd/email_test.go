@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -130,6 +131,51 @@ func TestEmailSendNeedsTheCodeFromAPreviewOfTheSameEmail(t *testing.T) {
 	}
 	if got := run(args(approved, send)); got.Status != "recorded" || got.Code != "" {
 		t.Fatalf("want the approved email recorded without a code, got %+v", got)
+	}
+}
+
+func TestEmailSendsWhatItPreviewedWithoutRepeatingTheBody(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX executable fixture")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", home)
+	t.Setenv("PATH", home+":/bin:/usr/bin")
+	received := filepath.Join(home, "received")
+	if err := os.WriteFile(filepath.Join(home, "node"), []byte("#!/bin/sh\ncat >'"+received+"'\necho \"$CLICKUP_EMAIL_COMMAND_PID\" >'"+received+".pid'\necho '{\"status\":\"ok\"}'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	email := func(body string, extra ...string) []string {
+		return append([]string{"email", "send", "abc123", "--from=sender@example.org", "--to=one@example.org", "--subject=Hello", "--body=" + body}, extra...)
+	}
+	preview := captureStdout(t, func() error { return Execute(email("First line\r\nSecond line\r\n")) })
+	for _, want := range []string{"First line\nSecond line\n", "This preview sent nothing.", "signature"} {
+		if !strings.Contains(preview, want) {
+			t.Fatalf("want %q in the preview, got %q", want, preview)
+		}
+	}
+	_, rest, _ := strings.Cut(preview, "--send ")
+	code := strings.Fields(rest)[0]
+	for _, mode := range [][]string{{"--json"}, {"--plain"}, nil} {
+		args := email("First line\nSecond line", append([]string{"--send=" + code}, mode...)...)
+		if out := captureStdout(t, func() error { return Execute(args) }); !strings.Contains(out, "recorded") || strings.Contains(out, "First line") {
+			t.Fatalf("want a result without the body, got %q", out)
+		}
+	}
+	data, err := os.ReadFile(received)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pid, err := os.ReadFile(received + ".pid"); err != nil || strings.TrimSpace(string(pid)) != strconv.Itoa(os.Getpid()) {
+		t.Fatalf("want the browser process to know its command %d, got %q, %v", os.Getpid(), pid, err)
+	}
+	var sent EmailSendCmd
+	if err := json.Unmarshal(data, &sent); err != nil {
+		t.Fatal(err)
+	}
+	if want := (EmailSendCmd{TaskID: "abc123", From: "sender@example.org", To: "one@example.org", Subject: "Hello", Body: "First line\nSecond line"}); sent != want {
+		t.Fatalf("want %+v, got %+v", want, sent)
 	}
 }
 

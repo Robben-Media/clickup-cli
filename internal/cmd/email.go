@@ -87,6 +87,8 @@ func (cmd *EmailSendCmd) code() (string, error) {
 	return hex.EncodeToString(sum[:4]), nil
 }
 
+const signatureNote = "ClickUp may add the sending account's signature, which this preview cannot show."
+
 func (cmd EmailSendCmd) Run(ctx context.Context) error {
 	if err := cmd.validate(); err != nil {
 		return newUsageError(err)
@@ -107,6 +109,9 @@ func (cmd EmailSendCmd) Run(ctx context.Context) error {
 		code = ""     // Only a preview hands out a code.
 		cmd.Body = "" // Keep sent content out of automation logs.
 	}
+	if code != "" && (outfmt.IsJSON(ctx) || outfmt.IsPlain(ctx)) {
+		fmt.Fprintln(os.Stderr, signatureNote)
+	}
 	if outfmt.IsJSON(ctx) {
 		return outfmt.WriteJSON(os.Stdout, struct {
 			Status string `json:"status"`
@@ -119,7 +124,7 @@ func (cmd EmailSendCmd) Run(ctx context.Context) error {
 	}
 	fmt.Printf("%s  task %s\nFrom: %s\nTo: %s\nSubject: %s\n\n%s\n", status, cmd.TaskID, cmd.From, cmd.To, cmd.Subject, cmd.Body)
 	if code != "" {
-		fmt.Printf("\nNot sent. To send exactly this email, repeat the command with --send %s\n", code)
+		fmt.Printf("\nThis preview sent nothing. To send this email, repeat the command with --send %s\n%s\n", code, signatureNote)
 	}
 	return nil
 }
@@ -144,7 +149,7 @@ func runEmailBrowser(ctx context.Context, msg *EmailSendCmd) error {
 	if err != nil {
 		return fmt.Errorf("encode task email: %w", err)
 	}
-	timeout := 2 * time.Minute
+	timeout := 3 * time.Minute
 	if msg == nil {
 		timeout = 15 * time.Minute
 	}
@@ -161,6 +166,7 @@ func runEmailBrowser(ctx context.Context, msg *EmailSendCmd) error {
 			child.Env = append(child.Env, k+"="+val)
 		}
 	}
+	child.Env = append(child.Env, "CLICKUP_EMAIL_COMMAND_PID="+strconv.Itoa(os.Getpid()))
 	response, err := child.Output()
 	if errors.Is(err, exec.ErrNotFound) {
 		return errors.New("email requires Node.js on PATH")
