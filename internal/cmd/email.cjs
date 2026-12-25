@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 
-async function compose(page, msg, reserve, stage) {
+async function compose(page, msg, reserve, stage, wait = 20000) {
   const {task_id: id, from, to, subject, body} = msg;
   const button = (root, name) => root.getByRole('button', {name, exact: true});
   const task = button(page, 'Copy Task ID ' + id);
@@ -73,11 +73,21 @@ async function compose(page, msg, reserve, stage) {
     .filter({has:page.getByText(to,{exact:true})});
   const matching = outgoing.locator('..')
     .filter({has:page.getByText(subject,{exact:true})});
-  const normalize = text => text.replace(/\s+/g, ' ').trim();
-  const copies = async () => (await matching.allInnerTexts())
-    .filter(text => normalize(text).includes(normalize(body))).length;
-  const before = await matching.count();
-  const previousCopies = await copies();
+  // ClickUp can load older history at any time, so a new element alone does not
+  // prove a send. Count an entry only if it was absent at the click and its own
+  // time label, outside the recipient, subject and body, says it was just made.
+  const entries = known => matching.evaluateAll((els,{known,to,subject,body})=>{
+    const flat = text => text.replace(/\s+/g,' ').trim();
+    const found = {current:0,unproven:0};
+    for (const el of els) {
+      let text = flat(el.innerText);
+      if (known?.has(el) || !text.includes(flat(body))) continue;
+      for (const part of [body,subject,to]) text = text.replace(flat(part),()=>'|');
+      if (/\b(just now|[1-5]?\d ?s(ec(ond)?s?)? ago)\b/i.test(text)) found.current++;
+      else found.unproven++;
+    }
+    return found;
+  },{known,to,subject,body});
   const verifyDraft = async () => {
     await checkTask();
     if (await email.getAttribute('aria-selected') !== 'true' ||
@@ -101,19 +111,31 @@ async function compose(page, msg, reserve, stage) {
   const snapshot = await panel.evaluate(el => [el.innerHTML, [...el.querySelectorAll('input')].map(i=>i.value)]);
   const url = page.url();
   await verifyDraft();
+  stage('the task shows an identical email from the last minute. Check the task and Sent mail');
+  if ((await entries()).current) throw Error();
   stage('this email was already attempted or its local receipt cannot be reserved. Check the task and Sent mail');
   await reserve();
   stage('send outcome unknown. Check the task and Sent mail. Do not retry');
-  await target.evaluate((el,{panel,marker,tab,snapshot,url})=>{
+  const known = await target.evaluateHandle((el,{panel,marker,tab,snapshot,url})=>{
     const current = [panel.innerHTML, [...panel.querySelectorAll('input')].map(i=>i.value)];
     if (location.href!==url || !marker.isConnected || !tab.isConnected ||
         tab.getAttribute('aria-selected')!=='true' || !panel.contains(el) ||
         !el.isConnected || el.disabled || !el.getClientRects().length ||
         JSON.stringify(current)!==JSON.stringify(snapshot)) throw Error();
+    const known = new WeakSet(document.querySelectorAll('*'));
     el.click();
+    return known;
   },{panel,marker,tab,snapshot,url});
-  await matching.nth(before).waitFor({timeout:20000});
-  if (await copies() !== previousCopies + 1) throw Error();
+  const deadline = Date.now() + wait;
+  let found = await entries(known);
+  while (!found.current && Date.now() < deadline) {
+    await page.waitForTimeout(100);
+    found = await entries(known);
+  }
+  if (!found.current && found.unproven) {
+    stage('send outcome unknown. A matching entry appeared, but nothing shows it is from this send. Check the task and Sent mail. Do not retry');
+  }
+  if (found.current !== 1) throw Error();
   await checkTask();
 }
 

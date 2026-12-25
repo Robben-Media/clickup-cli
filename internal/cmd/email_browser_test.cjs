@@ -42,9 +42,10 @@ async function fixture(t) {
         to.value='';
       };
       body.oninput=()=>{send.disabled=false;};
+      const record=(label,text='First line<br>Second line')=>log.insertAdjacentHTML('afterend','<article><div><span>Comment sent via email to</span><span>one@example.com</span></div><h4>Hello</h4><p>'+text+'</p><time>'+label+'</time></article>');
       send.onclick=()=>{
         log.textContent=JSON.stringify([sender.innerText,to.previousElementSibling.firstChild.textContent,subject.value,body.innerText]);
-        log.insertAdjacentHTML('afterend','<article><div><span>Comment sent via email to</span><span>one@example.com</span></div><h4>Hello</h4><p>First line<br>Second line</p></article>');
+        record('Just now');
       };
     </script>`}));
   await page.goto('https://app.clickup.com/t/1234/abc123');
@@ -87,6 +88,41 @@ test('changing the subject after verification stops the click',async t=>{
   await assert.rejects(compose(page,msg,async ()=>{
     await page.locator('#subject').fill('Unapproved replacement');
   },()=>{}));
+  assert.equal(await page.locator('#log').innerText(),'');
+});
+
+for (const [reason,change,body] of [
+  ['an old identical entry loads late',()=>{send.onclick=()=>setTimeout(()=>record('Dec 3 at 4:08 pm'),100);}],
+  ['a late entry shows no time',()=>{send.onclick=()=>setTimeout(()=>record(''),100);}],
+  ['only the text of a late entry says just now',()=>{send.onclick=()=>setTimeout(()=>record('Dec 3','Shipped just now'),100);},'Shipped just now'],
+  ['an entry from before the click changes its time',()=>{record('Dec 3'); send.onclick=()=>{document.querySelector('time').textContent='Just now';};}]
+]) {
+  test('does not report success when nothing was sent and '+reason,async t=>{
+    const page=await fixture(t);
+    await page.evaluate(change);
+    let stage;
+    await assert.rejects(compose(page,{...msg,body:body||msg.body},()=>{},s=>{stage=s;},1000));
+    assert.match(stage,/send outcome unknown.*Do not retry/);
+    assert.equal(await page.locator('#log').innerText(),'');
+  });
+}
+
+test('reports success for its own entry while an old identical one loads late',async t=>{
+  const page=await fixture(t);
+  await page.evaluate(()=>{
+    const submit=send.onclick;
+    send.onclick=()=>{record('Dec 3'); setTimeout(submit,300);};
+  });
+  await compose(page,msg,()=>{},()=>{});
+  assert.notEqual(await page.locator('#log').innerText(),'');
+});
+
+test('does not send when an identical email was recorded in the last minute',async t=>{
+  const page=await fixture(t);
+  await page.evaluate(()=>record('Just now'));
+  let stage;
+  await assert.rejects(compose(page,msg,()=>{},s=>{stage=s;}));
+  assert.match(stage,/identical email from the last minute/);
   assert.equal(await page.locator('#log').innerText(),'');
 });
 

@@ -3,7 +3,10 @@ package cmd
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,18 +28,18 @@ import (
 
 type EmailCmd struct {
 	Login EmailLoginCmd `cmd:"" help:"Open the dedicated ClickUp browser profile for sign-in"`
-	Send  EmailSendCmd  `cmd:"" help:"Preview one task email locally. Add --send to send it in ClickUp"`
+	Send  EmailSendCmd  `cmd:"" help:"Preview one task email locally. Add --send CODE from the preview to send it in ClickUp"`
 }
 
 type EmailLoginCmd struct{}
 
 type EmailSendCmd struct {
-	TaskID  string `arg:"" help:"Native ClickUp task ID" json:"task_id"`
-	From    string `required:"" help:"Exact linked sender address" json:"from"`
-	To      string `required:"" help:"One recipient address" json:"to"`
-	Subject string `required:"" help:"Single-line subject" json:"subject"`
-	Body    string `required:"" help:"Plain text or - to read from stdin" json:"body,omitempty"`
-	Send    bool   `help:"Send this email once instead of previewing" json:"-"`
+	TaskID  string  `arg:"" help:"Native ClickUp task ID" json:"task_id"`
+	From    string  `required:"" help:"Exact linked sender address" json:"from"`
+	To      string  `required:"" help:"One recipient address" json:"to"`
+	Subject string  `required:"" help:"Single-line subject" json:"subject"`
+	Body    string  `required:"" help:"Plain text or - to read from stdin" json:"body,omitempty"`
+	Send    *string `placeholder:"CODE" help:"Send this email once. CODE comes from its preview and stops matching if anything in the email changes" json:"-"`
 }
 
 var taskEmailID = regexp.MustCompile(`^[a-zA-Z0-9]+$`)
@@ -73,28 +76,51 @@ func (cmd *EmailSendCmd) validate() error {
 	return nil
 }
 
+// code identifies exactly what goes out. Call it after validate, which reads
+// the body from stdin and normalizes its newlines.
+func (cmd *EmailSendCmd) code() (string, error) {
+	envelope, err := json.Marshal([]string{cmd.TaskID, cmd.From, cmd.To, cmd.Subject, cmd.Body})
+	if err != nil {
+		return "", fmt.Errorf("encode task email: %w", err)
+	}
+	sum := sha256.Sum256(envelope)
+	return hex.EncodeToString(sum[:4]), nil
+}
+
 func (cmd EmailSendCmd) Run(ctx context.Context) error {
 	if err := cmd.validate(); err != nil {
 		return newUsageError(err)
 	}
+	code, err := cmd.code()
+	if err != nil {
+		return err
+	}
 	status := "preview"
-	if cmd.Send {
+	if cmd.Send != nil {
+		if subtle.ConstantTimeCompare([]byte(*cmd.Send), []byte(code)) != 1 {
+			return newUsageError(errors.New("nothing was sent. The --send code does not match this email. Preview it again, check it and use the code from that preview"))
+		}
 		if err := runEmailBrowser(ctx, &cmd); err != nil {
 			return err
 		}
 		status = "recorded"
+		code = ""     // Only a preview hands out a code.
 		cmd.Body = "" // Keep sent content out of automation logs.
 	}
 	if outfmt.IsJSON(ctx) {
 		return outfmt.WriteJSON(os.Stdout, struct {
 			Status string `json:"status"`
+			Code   string `json:"code,omitempty"`
 			EmailSendCmd
-		}{status, cmd})
+		}{status, code, cmd})
 	}
 	if outfmt.IsPlain(ctx) {
-		return outfmt.WritePlain(os.Stdout, []string{"STATUS", "TASK", "FROM", "TO", "SUBJECT", "BODY"}, [][]string{{status, cmd.TaskID, cmd.From, cmd.To, cmd.Subject, strconv.Quote(cmd.Body)}})
+		return outfmt.WritePlain(os.Stdout, []string{"STATUS", "TASK", "FROM", "TO", "SUBJECT", "BODY", "CODE"}, [][]string{{status, cmd.TaskID, cmd.From, cmd.To, cmd.Subject, strconv.Quote(cmd.Body), code}})
 	}
 	fmt.Printf("%s  task %s\nFrom: %s\nTo: %s\nSubject: %s\n\n%s\n", status, cmd.TaskID, cmd.From, cmd.To, cmd.Subject, cmd.Body)
+	if code != "" {
+		fmt.Printf("\nNot sent. To send exactly this email, repeat the command with --send %s\n", code)
+	}
 	return nil
 }
 

@@ -37,3 +37,21 @@ jobs:
         run: go test ./...
       - name: Build (Keychain / cgo)
         run: CGO_ENABLED=1 go build ./cmd/clickup
+
+  email-browser:
+    runs-on: ubuntu-latest
+    env:
+      CLICKUP_PLAYWRIGHT_DIR: /tmp/playwright/node_modules/playwright
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Install Playwright and Chromium
+        run: |
+          npm install --prefix /tmp/playwright --ignore-scripts --no-audit --no-fund playwright@1.65.2
+          node "$CLICKUP_PLAYWRIGHT_DIR/cli.js" install --with-deps chromium
+      - name: Allow the Chromium sandbox
+        run: sudo sysctl -e -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Test the email composer against a local page
+        run: node --test internal/cmd/email_browser_test.cjs
