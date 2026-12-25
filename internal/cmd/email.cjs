@@ -23,11 +23,21 @@ function sentEntries(page, {to,subject,body}, known) {
       const pending = /\b(sending|pending|queued|scheduled)\b/i;
       const holdsBody = el => textOf(el).includes(flat(body));
       const innermost = (list,test) => list.filter(el => test(el) && ![...el.children].some(test));
+      // A long email can be shortened to its beginning, with dots or "Show more".
+      const beginsBody = (el,entry) => {
+        const start = textOf(el).replace(/\s*(…|\.{3})?\s*((show|see|read|view) more)?$/i,'');
+        return start.length > 9 && start !== flat(subject) && flat(body).startsWith(start) &&
+          (start !== textOf(el) || /\b(show|see|read|view) more\b/i.test(textOf(entry)));
+      };
       const found = {all:0,fresh:0,failed:0};
       for (const entry of els) {
-        if (known?.has(entry) || !holdsBody(entry)) continue;
-        found.all++;
+        if (known?.has(entry)) continue;
         const parts = [...entry.querySelectorAll('*')].filter(el => el.getClientRects().length);
+        if (!holdsBody(entry)) {
+          if (parts.some(el => beginsBody(el,entry))) found.all++;
+          continue;
+        }
+        found.all++;
         let rest = textOf(entry);
         for (const part of [body,subject,to]) rest = rest.replace(flat(part),()=>'|');
         rest += parts.map(el => ' | ' + (el.getAttribute('aria-label') || '') + ' | ' + (el.title || '')).join('');
@@ -43,15 +53,14 @@ function sentEntries(page, {to,subject,body}, known) {
     },{known,to,subject,body});
 }
 
-// recipientRow lists the visible words, button names and addresses around the
-// recipient, Cc and Bcc fields, and any filled field besides recipient and subject.
-function recipientRow(recipient, subject) {
+// composerState lists the visible words, button names and addresses of the whole
+// composer outside the text, and any filled field besides recipient and subject.
+function composerState(recipient, subject) {
   return recipient.evaluate((input,subject)=>{
     const buttons = el => [...el.querySelectorAll('button,[role="button"]')].filter(b => b.getClientRects().length)
       .map(b => (b.getAttribute('aria-label') || b.innerText || b.title || '').trim());
-    let row = input;
-    while (row && !(buttons(row).includes('Cc') && buttons(row).includes('Bcc'))) row = row.parentElement;
-    if (!row) throw Error();
+    const row = input.closest('[role="tabpanel"]');
+    if (!row || !buttons(row).includes('Cc') || !buttons(row).includes('Bcc')) throw Error();
     const outside = el => !el.closest('[contenteditable="true"]');
     const words = [];
     const walk = document.createTreeWalker(row,NodeFilter.SHOW_TEXT);
@@ -102,7 +111,7 @@ async function compose(page, msg, reserve, stage, {wait = 20000, settle = 5000} 
   const recipient = box.getByRole('textbox',{name:'',exact:true}).and(box.locator('input:visible'));
   const send = button(box, 'Send');
   const remove = button(box, 'Remove');
-  const attached = async () => await box.getByRole('button',{name:/(remove|delete|detach) (attachment|file)/i}).count() > 0 ||
+  const attached = async () => await box.getByRole('button',{name:/\b(remove|delete|detach)\b/i}).count() > 0 ||
     await box.evaluate(el => {
       const walk = document.createTreeWalker(el,NodeFilter.SHOW_TEXT);
       while (walk.nextNode()) {
@@ -116,9 +125,9 @@ async function compose(page, msg, reserve, stage, {wait = 20000, settle = 5000} 
   await editor.waitFor();
   stage('existing draft or unexpected fields. Inspect the task before sending');
   if (await title.inputValue() || await recipient.inputValue() ||
-      (await editor.innerText()).trim() || await remove.count() ||
+      (await editor.innerText()).trim() ||
       await attached() || await send.isEnabled()) throw Error();
-  const pristine = await recipientRow(recipient,subject);
+  const pristine = await composerState(recipient,subject);
 
   stage('the requested sender is unavailable or ambiguous');
   const fromRow = box.getByText('From:', {exact:true}).locator('..');
@@ -153,10 +162,10 @@ async function compose(page, msg, reserve, stage, {wait = 20000, settle = 5000} 
   await send.waitFor();
   stage('draft or recipient mismatch. Inspect the unsent draft');
   const split = text => text.trim().split(/\s+/);
-  // Anything new around the recipient that is not the approved address or the
-  // chosen sender is a Cc, a Bcc or another recipient, whatever its button says.
-  const onlyRecipient = async () => {
-    const row = await recipientRow(recipient,subject);
+  // Anything new in the composer that is not the approved address or the chosen
+  // sender could be a Cc, a Bcc or an attachment, whatever its button says.
+  const nothingAdded = async () => {
+    const row = await composerState(recipient,subject);
     return !row.filled && row.addresses.every(a => [to,from].some(ok => ok.toLowerCase() === a.toLowerCase())) &&
       !extras(row.words,pristine.words,[...split(chosen),to,'Remove']).length &&
       !extras(row.buttons.filter(name => !name.includes(to)),pristine.buttons,[chosen.trim(),'Remove']).length;
@@ -174,7 +183,7 @@ async function compose(page, msg, reserve, stage, {wait = 20000, settle = 5000} 
         !await remove.locator('..').getByText(to,{exact:true}).isVisible() ||
         await title.inputValue() !== subject ||
         (await editor.innerText()).replace(/\r\n/g,'\n').replace(/\n$/,'') !== body ||
-        !await onlyText() || !await onlyRecipient() || await attached() ||
+        !await onlyText() || !await nothingAdded() ||
         !await send.isEnabled()) throw Error();
   };
   await verifyDraft();
@@ -254,7 +263,10 @@ function reserveAttempt(profile,msg) {
 }
 
 // A killed command cannot report what this process does, so stop before sending.
+// Its process number can outlive it, but this process then gets a new parent.
+const parent = process.ppid;
 function requireCommand() {
+  if (process.ppid !== parent) throw Error();
   process.kill(Number(process.env.CLICKUP_EMAIL_COMMAND_PID || NaN),0);
 }
 

@@ -60,6 +60,7 @@ async function serve(context, {entries = [], status = 200, saved = entry('Just n
 // The driver loads this file in place of Playwright and gets an offline browser.
 const chromium = {
   async launchPersistentContext(profile, options) {
+    fs.writeFileSync(process.env.STARTED_FILE,'');
     const real = require(process.env.REAL_PLAYWRIGHT);
     const context = await real.chromium.launchPersistentContext(profile,{...options,offline:true});
     const state = await serve(context);

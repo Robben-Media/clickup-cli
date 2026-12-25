@@ -59,6 +59,12 @@ for (const [reason,change,expected] of [
   ['late Bcc name without an address',()=>body.addEventListener('input',()=>bcc.insertAdjacentHTML('afterend','<span>Boss</span>')),/mismatch/],
   ['late Cc entry that is only a button',()=>body.addEventListener('input',()=>cc.insertAdjacentHTML('afterend','<button aria-label="Clear Boss">&nbsp;</button>')),/mismatch/],
   ['Cc address typed into its own field',()=>body.addEventListener('input',()=>cc.insertAdjacentHTML('afterend','<input aria-label="Cc field" value="boss@example.net">')),/mismatch/],
+  ['late Cc address on its own line',()=>body.addEventListener('input',()=>body.insertAdjacentHTML('beforebegin','<div>boss@example.net</div>')),/mismatch/],
+  ['Cc address on its own line that was already there',()=>body.insertAdjacentHTML('beforebegin','<div>boss@example.net</div>'),/mismatch/],
+  ['late attachment named only in a tooltip',()=>body.addEventListener('input',()=>body.insertAdjacentHTML('afterend','<div title="contract.pdf"><button>Delete</button></div>')),/mismatch/],
+  ['late attachment with its name in two parts',()=>body.addEventListener('input',()=>body.insertAdjacentHTML('afterend','<div><span>contract</span><span>.pdf</span><button>Delete</button></div>')),/mismatch/],
+  ['existing attachment with a Delete button',()=>body.insertAdjacentHTML('afterend','<div title="contract.pdf"><button>Delete</button></div>'),/existing draft/],
+  ['existing attachment known only by its file name',()=>body.insertAdjacentHTML('afterend','<span>contract.pdf</span>'),/existing draft/],
   ['Cc address that was already there',()=>cc.insertAdjacentHTML('afterend','<span>boss@example.net</span>'),/mismatch/],
   ['Cc field in place of its button',()=>body.addEventListener('input',()=>{cc.hidden=true;}),/mismatch/],
   ['late change to the subject',()=>body.addEventListener('input',()=>{subject.value='Other';}),/mismatch/],
@@ -87,6 +93,7 @@ test('changing the subject after verification stops the click',async t=>{
   assert.deepEqual(state.sent,[]);
 });
 
+const old = 'Dec 3 at 4:08 pm';
 for (const [age,label] of [['old','Dec 3 at 4:08 pm'],['new','Just now']]) {
   test('does not send when the task already shows the same email with a time that is '+age,async t=>{
     const {page,state}=await fixture(t,{entries:[fake.entry(label)]});
@@ -94,6 +101,23 @@ for (const [age,label] of [['old','Dec 3 at 4:08 pm'],['new','Just now']]) {
     assert.deepEqual(state.sent,[]);
   });
 }
+
+for (const [how,text] of [
+  ['with dots','First line Sec...'],
+  ['with a Show more button','<span>First line Sec</span><button>Show more</button>']
+]) {
+  test('does not send when the task already shows the same email shortened '+how,async t=>{
+    const {page,state}=await fixture(t,{entries:[fake.entry(old,text)]});
+    assert.match(await submit(page),/already shows this email.*by hand/);
+    assert.deepEqual(state.sent,[]);
+  });
+}
+
+test('sends when the task shows a different shortened email',async t=>{
+  const {page,state}=await fixture(t,{entries:[fake.entry(old,'First line of another... <button>Show more</button>')]});
+  assert.equal(await submit(page),'recorded');
+  assert.deepEqual(state.sent,[approved]);
+});
 
 // The page shows each entry at once, before the server answers.
 for (const [reason,server,expected] of [
@@ -112,7 +136,6 @@ for (const [reason,server,expected] of [
   });
 }
 
-const old = 'Dec 3 at 4:08 pm';
 for (const [reason,html,text] of [
   ['an old identical entry loads late',fake.entry(old)],
   ['a late entry shows no time',fake.entry('')],
@@ -171,14 +194,19 @@ test('a second attempt with the same envelope remains blocked after an interrupt
 });
 
 // Run the whole driver as the command does, with a browser that serves the local page.
-async function drive(t, commandPid) {
+// With orphan set, the process that started the driver ends while the browser opens.
+async function drive(t, commandPid, orphan = false) {
   const dir=fs.mkdtempSync(path.join(os.tmpdir(),'email-'));
   t.after(()=>fs.rmSync(dir,{recursive:true}));
   fs.mkdirSync(path.join(dir,'email-profile'),{mode:0o700});
   const sent=path.join(dir,'sent');
-  const child=spawn(process.execPath,[path.join(__dirname,'email.cjs')],{cwd:dir,stdio:['pipe','pipe','inherit'],
+  const started=path.join(dir,'started');
+  const driver=path.join(__dirname,'email.cjs');
+  const starter=`require('node:child_process').spawn(process.execPath,[${JSON.stringify(driver)}],{stdio:'inherit'});
+    setInterval(()=>{ if (require('node:fs').existsSync(${JSON.stringify(started)})) process.exit(); },5);`;
+  const child=spawn(process.execPath,orphan ? ['-e',starter] : [driver],{cwd:dir,stdio:['pipe','pipe','inherit'],
     env:{...process.env,CLICKUP_PLAYWRIGHT_DIR:path.join(__dirname,'testdata','clickup_page.cjs'),
-      REAL_PLAYWRIGHT:process.env.CLICKUP_PLAYWRIGHT_DIR || require.resolve('playwright'),SENT_FILE:sent,CLICKUP_EMAIL_COMMAND_PID:String(commandPid)}});
+      REAL_PLAYWRIGHT:process.env.CLICKUP_PLAYWRIGHT_DIR || require.resolve('playwright'),SENT_FILE:sent,STARTED_FILE:started,CLICKUP_EMAIL_COMMAND_PID:String(commandPid)}});
   child.stdin.end(JSON.stringify(msg));
   let out='';
   for await (const chunk of child.stdout) out+=chunk;
@@ -193,6 +221,12 @@ test('the driver stops before the click when its command is gone',async t=>{
   const command=spawn(process.execPath,['-e','']);
   await new Promise(done=>command.on('exit',done));
   const {result,sent}=await drive(t,command.pid);
+  assert.equal(result.status,'failed');
+  assert.equal(sent,false);
+});
+
+test('the driver stops before the click when the process that started it has ended',async t=>{
+  const {result,sent}=await drive(t,process.pid,true);
   assert.equal(result.status,'failed');
   assert.equal(sent,false);
 });
